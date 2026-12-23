@@ -1,0 +1,152 @@
+STUDENT APP - AWS DEPLOYMENT WITH GITHUB ACTIONS
+
+Stack: React (Vite) + Spring Boot (Java 17, Maven) + MySQL (AWS RDS)
+
+1. CREATE AWS RESOURCES
+- EC2: Ubuntu 24.04. Inbound ports 22, 80, 8080 from 0.0.0.0/0
+  (port 22 open to all is for practice only; use key login).
+- RDS: MySQL, username admin, your own new password.
+  Allow port 3306 only from the EC2 security group.
+- Elastic IP: attach it to EC2.
+- On EC2, create the database:
+    sudo apt update && sudo apt install -y mysql-client
+    mysql -h <rds-endpoint> -u admin -p -e "CREATE DATABASE student_db;"
+  The app creates its own table (user).
+
+2. PREPARE GITHUB REPO
+- Fork abhipraydhoble/studentapplication and clone your fork.
+- In backend/src/main/resources/application.properties, replace the
+  three datasource lines with:
+    spring.datasource.url=${DB_URL}
+    spring.datasource.username=${DB_USERNAME}
+    spring.datasource.password=${DB_PASSWORD}
+- Put deploy.yml in .github/workflows/ and setup-ec2.sh in the main folder.
+- Commit, but do not push yet.
+
+3. ADD SECRETS
+Settings > Secrets and variables > Actions > New repository secret
+  EC2_HOST     = EC2 Elastic IP
+  EC2_SSH_KEY  = full contents of your .pem file
+  DB_URL       = jdbc:mariadb://<rds-endpoint>:3306/student_db?sslMode=trust
+  DB_USERNAME  = admin
+  DB_PASSWORD  = your RDS password (avoid " and \)
+
+4. SET UP SERVER (ONCE)
+    scp -i key.pem setup-ec2.sh ubuntu@<EC2-IP>:~
+    ssh -i key.pem ubuntu@<EC2-IP> "bash setup-ec2.sh"
+
+5. DEPLOY
+- Enable workflows in the Actions tab, then run: git push
+- When the run is green, open http://<EC2-IP>
+
+TROUBLESHOOTING
+    sudo systemctl status studentapp
+    sudo journalctl -u studentapp -n 50
+- SSH timeout: check port 22 and EC2_HOST.
+- Database error: check RDS security group, DB_URL and password.
+- Page loads but no data: check port 8080.
+
+NOTE: The app has no login. Use test data only, and delete AWS
+resources when finished to avoid charges.
+
+==================== FILE: setup-ec2.sh ====================
+#!/bin/bash
+# Run ONCE on a new Ubuntu 24.04 EC2 instance:  bash setup-ec2.sh
+set -e
+sudo apt update
+sudo apt install -y openjdk-17-jre-headless apache2 mysql-client
+mkdir -p /home/ubuntu/app
+
+sudo tee /etc/systemd/system/studentapp.service > /dev/null <<'UNIT'
+[Unit]
+Description=Student App Backend
+After=network.target
+
+[Service]
+User=ubuntu
+EnvironmentFile=/etc/studentapp.env
+ExecStart=/usr/bin/java -jar /home/ubuntu/app/app.jar
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+sudo systemctl daemon-reload
+sudo systemctl enable studentapp apache2
+sudo systemctl start apache2
+echo "Server is ready. Now push to GitHub."
+
+==================== FILE: deploy.yml ====================
+name: Deploy Student App
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: deploy
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+
+      - name: Build backend
+        working-directory: backend
+        run: mvn -B clean package -DskipTests
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Build frontend
+        working-directory: frontend
+        env:
+          VITE_API_URL: http://${{ secrets.EC2_HOST }}:8080/api
+        run: |
+          npm ci
+          npm run build
+
+      - name: Deploy to EC2
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          DB_URL: ${{ secrets.DB_URL }}
+          DB_USERNAME: ${{ secrets.DB_USERNAME }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+        run: |
+          umask 077
+          echo "$EC2_SSH_KEY" > key.pem
+          printf 'DB_URL="%s"\nDB_USERNAME="%s"\nDB_PASSWORD="%s"\n' \
+            "$DB_URL" "$DB_USERNAME" "$DB_PASSWORD" > studentapp.env
+          cp backend/target/student-registration-backend-0.0.1-SNAPSHOT.jar app.jar
+          tar -czf frontend.tar.gz -C frontend/dist .
+
+          OPTS="-i key.pem -o StrictHostKeyChecking=accept-new"
+          scp $OPTS app.jar frontend.tar.gz studentapp.env ubuntu@$EC2_HOST:/home/ubuntu/app/
+
+          ssh $OPTS ubuntu@$EC2_HOST 'set -e
+            cd /home/ubuntu/app
+            sudo install -m 600 -o root -g root studentapp.env /etc/studentapp.env
+            rm studentapp.env
+            sudo rm -rf /var/www/html/*
+            sudo tar -xzf frontend.tar.gz --no-same-owner -C /var/www/html
+            sudo chmod -R a+rX /var/www/html
+            sudo systemctl restart studentapp'
+
+      - name: Check backend
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+        run: curl --fail --retry 12 --retry-delay 5 --retry-all-errors http://$EC2_HOST:8080/api/users

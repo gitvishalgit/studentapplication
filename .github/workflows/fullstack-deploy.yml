@@ -63,7 +63,7 @@ jobs:
       - name: Build JAR and rename to app.jar
         run: |
           
-          ./mvn clean package -DskipTests
+          mvn clean package -DskipTests
           # Rename whatever JAR Maven produced to app.jar to match studentapp.service
           mv target/*.jar target/app.jar
 
